@@ -1,0 +1,393 @@
+"""BIO 393 - Data-informed eastern cottontail what-if simulator.
+
+Field observations: Hunt et al. (2014), Urban Ecosystems 17:547-560.
+DOI: 10.1007/s11252-013-0334-z, Table 1.
+
+This is an educational, deterministic model, NOT a validated forecast.
+The survival estimate is apparent survival (may include emigration),
+and recruitment includes births and immigration combined.
+"""
+
+import csv
+import argparse
+from pathlib import Path
+
+# Locate project files relative to this script, not the shell's working directory.
+BASE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
+OBSERVATIONS = BASE / "observed_cottontails.csv"
+
+# Published annual apparent survival.
+
+SURVIVAL = 0.304
+
+# Assumed carrying capacity multiplier.
+
+K_MULTIPLIER = 1.5
+
+# Assumed 35 percent decrease in carrying capacity.
+
+HABITAT_REMAINING = 0.65
+
+# Assumed 25 percent relative decrease in survival.
+
+SURVIVAL_REMAINING = 0.75
+
+# Number of years simulated.
+
+FORECAST_YEARS = 10
+
+
+def load_observations(path=OBSERVATIONS):
+    """Read the published population estimates."""
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Observed population CSV not found: {path}"
+        )
+
+    with open(path, newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+
+    required_columns = {"year", "estimated_population"}
+    missing_columns = required_columns.difference(rows[0].keys() if rows else [])
+    if missing_columns:
+        raise ValueError(
+            "Missing CSV column(s): " + ", ".join(sorted(missing_columns))
+        )
+
+    data = [
+        {
+            "year": int(row["year"]),
+            "population": float(row["estimated_population"]),
+            "se": float(row.get("population_se") or 0),
+            "density": float(row.get("density_per_ha") or 0)
+        }
+        for row in rows
+    ]
+
+    if len(data) < 3 or any(row["population"] <= 0 for row in data):
+        raise ValueError(
+            "Need at least three positive observed populations"
+        )
+
+    if any(
+        data[i + 1]["year"] != data[i]["year"] + 1
+        for i in range(len(data) - 1)
+    ):
+        raise ValueError("Observation years must be consecutive")
+
+    if [row["year"] for row in data] != [2010, 2011, 2012]:
+        raise ValueError("Observation years must be exactly 2010, 2011, and 2012")
+
+    if any(row["se"] < 0 or row["density"] < 0 for row in data):
+        raise ValueError("Standard errors and densities must be nonnegative")
+
+    return data
+
+
+def next_population(n, survival, recruitment, capacity):
+    """Annual state equation: N_next = s*N + b*N*max(0, 1-N/K).
+
+    Adult apparent survival is a literature estimate.
+    Recruitment represents surviving young plus immigrants.
+    The density term is a model assumption.
+    """
+
+    if n < 0 or not 0 <= survival <= 1 or recruitment < 0 or capacity <= 0:
+        raise ValueError(
+            "Population, survival, recruitment and K must be valid"
+        )
+
+    return max(
+        0.0,
+        survival * n
+        + recruitment * n * max(0.0, 1 - n / capacity)
+    )
+
+
+def fit_recruitment(observations, survival, capacity):
+    """Estimate recruitment using least squares.
+
+    Carrying capacity is assumed rather than estimated.
+    """
+
+    xs = []
+    ys = []
+
+    for before, after in zip(observations[:-1], observations[1:]):
+        n = before["population"]
+
+        xs.append(n * max(0.0, 1 - n / capacity))
+        ys.append(after["population"] - survival * n)
+
+    denominator = sum(x * x for x in xs)
+
+    if denominator <= 0:
+        raise ValueError(
+            "Cannot fit recruitment: invalid K or observations"
+        )
+
+    return max(
+        0.0,
+        sum(x * y for x, y in zip(xs, ys)) / denominator
+    )
+
+
+def project(start_year, start_population, years, survival, recruitment, k):
+
+    if years < 0 or int(years) != years:
+        raise ValueError("Years must be a nonnegative integer")
+
+    output = [(start_year, float(start_population))]
+
+    for offset in range(1, years + 1):
+
+        population = next_population(
+            output[-1][1],
+            survival,
+            recruitment,
+            k
+        )
+
+        output.append((start_year + offset, population))
+
+    return output
+
+
+def write_csv(path, columns, rows):
+
+    with open(path, "w", newline="", encoding="utf-8") as stream:
+
+        writer = csv.writer(stream)
+        writer.writerow(columns)
+        writer.writerows(rows)
+
+
+def main(argv=None):
+
+    parser = argparse.ArgumentParser(
+        description="Run the eastern-cottontail what-if simulator."
+    )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        default=OBSERVATIONS,
+        help="Observed CSV (default: observed_cottontails.csv beside this script)"
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=BASE,
+        help="Folder for CSV and PNG output"
+    )
+    args = parser.parse_args(argv)
+
+    output_dir = args.output_dir.resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        data = load_observations(args.input.resolve())
+    except (FileNotFoundError, ValueError) as error:
+        parser.error(str(error))
+
+    capacity = K_MULTIPLIER * max(
+        row["population"] for row in data
+    )
+
+    recruitment = fit_recruitment(
+        data,
+        SURVIVAL,
+        capacity
+    )
+
+    year = data[-1]["year"]
+    n0 = data[-1]["population"]
+
+    # Define the three simulation scenarios.
+
+    scenarios = {
+        "baseline": (
+            SURVIVAL,
+            capacity
+        ),
+        "habitat_loss": (
+            SURVIVAL,
+            capacity * HABITAT_REMAINING
+        ),
+        "higher_mortality": (
+            SURVIVAL * SURVIVAL_REMAINING,
+            capacity
+        )
+    }
+
+    curves = {
+        name: project(
+            year,
+            n0,
+            FORECAST_YEARS,
+            s,
+            recruitment,
+            k
+        )
+        for name, (s, k) in scenarios.items()
+    }
+
+    rows = [
+        [curves["baseline"][i][0]]
+        + [curves[name][i][1] for name in scenarios]
+        for i in range(FORECAST_YEARS + 1)
+    ]
+
+    write_csv(
+        output_dir / "scenario_results.csv",
+        ["year"] + list(scenarios),
+        rows
+    )
+
+    # Compare fitted values with published annual transitions.
+
+    comparisons = []
+
+    for before, after in zip(data[:-1], data[1:]):
+
+        fitted = next_population(
+            before["population"],
+            SURVIVAL,
+            recruitment,
+            capacity
+        )
+
+        comparisons.append([
+            before["year"],
+            after["year"],
+            after["population"],
+            fitted,
+            fitted - after["population"]
+        ])
+
+    write_csv(
+        output_dir / "model_fit.csv",
+        [
+            "from_year",
+            "to_year",
+            "observed_next",
+            "model_next",
+            "residual"
+        ],
+        comparisons
+    )
+
+    # Graph 1: Published population estimates.
+
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError as error:
+        raise RuntimeError(
+            "Plotting requires matplotlib. Install it with "
+            "`python3 -m pip install -r requirements.txt`."
+        ) from error
+
+    plt.figure(figsize=(9, 5))
+
+    plt.errorbar(
+        [d["year"] for d in data],
+        [d["population"] for d in data],
+        yerr=[d["se"] for d in data],
+        fmt="o-",
+        capsize=4,
+        color=(25/255, 42/255, 67/255),
+        label="Published population estimates +/- SE"
+    )
+
+    plt.title(
+        "Eastern cottontails: observed Chicago park populations"
+    )
+
+    plt.xlabel("Winter survey year")
+    plt.ylabel("Estimated rabbits")
+    plt.xticks([2010, 2011, 2012])
+    plt.grid(alpha=0.2)
+    plt.legend()
+    plt.tight_layout()
+
+    plt.savefig(
+        output_dir / "observed_population.png",
+        dpi=180
+    )
+
+    plt.close()
+
+    # Graph 2: Illustrative simulation scenarios.
+
+    plt.figure(figsize=(9, 5))
+
+    colors = [
+        (21/255, 122/255, 102/255),
+        (199/255, 126/255, 50/255),
+        (79/255, 97/255, 165/255)
+    ]
+
+    for (name, values), color in zip(curves.items(), colors):
+
+        plt.plot(
+            [x[0] for x in values],
+            [x[1] for x in values],
+            linewidth=2.8,
+            label=name.replace("_", " ").title(),
+            color=color
+        )
+
+    plt.xlabel("Year")
+    plt.ylabel("Simulated rabbits")
+
+    plt.title(
+        "Data-informed what-if simulations (illustrative, not forecasts)"
+    )
+
+    plt.legend()
+    plt.grid(alpha=0.2)
+    plt.tight_layout()
+
+    plt.savefig(
+        output_dir / "scenario_comparison.png",
+        dpi=180
+    )
+
+    plt.close()
+
+    # Display the simulation results.
+
+    print(
+        "Published observed counts:",
+        [(d["year"], int(d["population"])) for d in data]
+    )
+
+    print(
+        f"Published apparent survival: {SURVIVAL:.3f}"
+    )
+
+    print(
+        f"Assumed K: {capacity:.1f}; fitted recruitment b: {recruitment:.6f}"
+    )
+
+    print(
+        "Year",
+        year + FORECAST_YEARS,
+        "modeled populations:"
+    )
+
+    for name, series in curves.items():
+
+        print(f" {name}: {series[-1][1]:.1f}")
+
+    print("Simulation completed.")
+    print("Created observed_population.png")
+    print("Created scenario_comparison.png")
+    print("Created model_fit.csv")
+    print("Created scenario_results.csv")
+
+
+if __name__ == "__main__":
+    main()

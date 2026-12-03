@@ -1,0 +1,374 @@
+# BIO 393 - Data-informed eastern cottontail simulator, R version
+# Hunt et al. (2014), Urban Ecosystems 17:547-560.
+# DOI: 10.1007/s11252-013-0334-z
+# Measured: 2010/2011/2012 abundance, density, errors.
+# Published 2010-2011 apparent survival.
+# Assumed: carrying capacity, habitat reduction, survival reduction.
+# This script independently fits the model, runs scenarios, and makes graphs.
+
+args <- commandArgs(trailingOnly = TRUE)
+
+input_file <- if (length(args) >= 1) args[[1]] else "observed_cottontails.csv"
+output_dir <- if (length(args) >= 2) args[[2]] else "."
+
+script_args <- grep("^--file=", commandArgs(FALSE), value = TRUE)
+script_dir <- if (length(script_args) > 0) {
+  normalizePath(dirname(sub("^--file=", "", script_args[[1]])))
+} else {
+  getwd()
+}
+
+if (!grepl("^(/|[A-Za-z]:)", input_file) &&
+    !file.exists(input_file) &&
+    file.exists(file.path(script_dir, input_file))) {
+  input_file <- file.path(script_dir, input_file)
+}
+
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+if (!file.exists(input_file)) {
+  stop(
+    "Input CSV not found: ", input_file,
+    "\nUse: Rscript \"R- Code\" [input.csv] [output-directory]"
+  )
+}
+
+obs <- read.csv(input_file)
+
+stopifnot(nrow(obs) >= 3, all(obs$estimated_population > 0))
+stopifnot(identical(as.integer(obs$year), 2010:2012))
+stopifnot(all(is.finite(obs$estimated_population)))
+
+if (!"population_se" %in% names(obs)) {
+  obs$population_se <- 0
+}
+if (any(!is.finite(obs$population_se)) || any(obs$population_se < 0)) {
+  stop("population_se must contain finite, nonnegative values")
+}
+
+# Parameters
+# Published annual apparent survival.
+
+survival <- 0.304
+
+# Assumed carrying capacity multiplier.
+
+k_multiplier <- 1.5
+
+# Assumed 35 percent decrease in carrying capacity.
+
+habitat_remaining <- 0.65
+
+# Assumed 25 percent relative decrease in survival.
+
+survival_remaining <- 0.75
+
+# Number of years simulated.
+
+forecast_years <- 10
+
+capacity <- max(obs$estimated_population) * k_multiplier
+
+# Density-dependent recruitment model.
+# N_next = survival*N + recruitment*N*max(0, 1-N/K)
+# Recruitment means surviving young plus immigration.
+# Recruitment is not the birth rate.
+
+next_population <- function(n, survival, recruitment, capacity) {
+
+  if (n < 0 || survival < 0 || survival > 1 ||
+      recruitment < 0 || capacity <= 0) {
+    stop("Invalid model parameter")
+  }
+
+  max(
+    0,
+    survival * n +
+    recruitment * n * max(0, 1 - n / capacity)
+  )
+}
+
+# Estimate recruitment using observed population data.
+
+fit_recruitment <- function(data, survival, capacity) {
+
+  current <- head(data$estimated_population, -1)
+  following <- tail(data$estimated_population, -1)
+
+  x <- current * pmax(0, 1 - current / capacity)
+  y <- following - survival * current
+
+  if (sum(x * x) <= 0) {
+    stop("Cannot fit model")
+  }
+
+  max(0, sum(x * y) / sum(x * x))
+}
+
+recruitment <- fit_recruitment(
+  obs,
+  survival,
+  capacity
+)
+
+# Project population across multiple years.
+
+project <- function(n0, start_year, years, survival, recruitment, k) {
+
+  populations <- numeric(years + 1)
+
+  populations[1] <- n0
+
+  for (i in seq_len(years)) {
+
+    populations[i + 1] <- next_population(
+      populations[i],
+      survival,
+      recruitment,
+      k
+    )
+  }
+
+  data.frame(
+    year = start_year + 0:years,
+    population = populations
+  )
+}
+
+start_year <- tail(obs$year, 1)
+start_population <- tail(obs$estimated_population, 1)
+
+# Scenario 1: Baseline population.
+
+baseline <- project(
+  start_population,
+  start_year,
+  forecast_years,
+  survival,
+  recruitment,
+  capacity
+)
+
+# Scenario 2: Habitat loss.
+
+habitat <- project(
+  start_population,
+  start_year,
+  forecast_years,
+  survival,
+  recruitment,
+  capacity * habitat_remaining
+)
+
+# Scenario 3: Higher mortality.
+
+mortality <- project(
+  start_population,
+  start_year,
+  forecast_years,
+  survival * survival_remaining,
+  recruitment,
+  capacity
+)
+
+# Combine the simulation results.
+
+scenarios <- data.frame(
+  year = baseline$year,
+  baseline = baseline$population,
+  habitat_loss = habitat$population,
+  higher_mortality = mortality$population
+)
+
+write.csv(
+  scenarios,
+  file.path(output_dir, "R_scenario_results.csv"),
+  row.names = FALSE
+)
+
+# Compare fitted values with published annual transitions.
+
+fit <- data.frame(
+  from_year = head(obs$year, -1),
+  to_year = tail(obs$year, -1),
+  observed_next = tail(obs$estimated_population, -1),
+  model_next = mapply(
+    next_population,
+    head(obs$estimated_population, -1),
+    MoreArgs = list(
+      survival = survival,
+      recruitment = recruitment,
+      capacity = capacity
+    )
+  )
+)
+
+fit$residual <- fit$model_next - fit$observed_next
+
+write.csv(
+  fit,
+  file.path(output_dir, "R_model_fit.csv"),
+  row.names = FALSE
+)
+
+# Graph 1: Published population estimates.
+# Error bars represent standard error.
+
+png(
+  file.path(output_dir, "R_observed_population.png"),
+  width = 1100,
+  height = 650,
+  res = 145
+)
+
+plot(
+  obs$year,
+  obs$estimated_population,
+  type = "b",
+  pch = 19,
+  col = "black",
+  xaxt = "n",
+  xlab = "Winter survey year",
+  ylab = "Estimated rabbits",
+  main = "Observed eastern cottontails in Chicago (Hunt et al. 2014)",
+  ylim = range(
+    c(
+      obs$estimated_population - obs$population_se,
+      obs$estimated_population + obs$population_se
+    )
+  )
+)
+
+axis(
+  1,
+  at = obs$year
+)
+
+arrows(
+  obs$year,
+  obs$estimated_population - obs$population_se,
+  obs$year,
+  obs$estimated_population + obs$population_se,
+  angle = 90,
+  code = 3,
+  length = 0.06
+)
+
+dev.off()
+
+# Graph 2: Illustrative simulation scenarios.
+# These simulated outcomes are not observed field data.
+
+png(
+  file.path(output_dir, "R_scenario_comparison.png"),
+  width = 1100,
+  height = 650,
+  res = 145
+)
+
+matplot(
+  scenarios$year,
+  scenarios[, 2:4],
+  type = "l",
+  lty = 1,
+  lwd = 3,
+  col = c(
+    "darkgreen",
+    "darkorange3",
+    "steelblue4"
+  ),
+  xlab = "Year",
+  ylab = "Simulated rabbits",
+  main = "Data-informed eastern cottontail what-if scenarios"
+)
+
+legend(
+  "topright",
+  legend = c(
+    "Baseline",
+    "35% lower assumed K",
+    "25% lower apparent survival"
+  ),
+  col = c(
+    "darkgreen",
+    "darkorange3",
+    "steelblue4"
+  ),
+  lty = 1,
+  lwd = 3,
+  bty = "n"
+)
+
+dev.off()
+
+# Verify that R results agree with Python results.
+# This comparison runs if Python output is available.
+
+python_results <- file.path(output_dir, "scenario_results.csv")
+if (!file.exists(python_results)) {
+  python_results <- file.path(script_dir, "scenario_results.csv")
+}
+
+if (file.exists(python_results)) {
+
+  python <- read.csv(python_results)
+
+  stopifnot(
+    identical(python$year, scenarios$year)
+  )
+
+  stopifnot(
+    isTRUE(
+      all.equal(
+        as.matrix(python[, 2:4]),
+        as.matrix(scenarios[, 2:4]),
+        tolerance = 1e-8,
+        check.attributes = FALSE
+      )
+    )
+  )
+
+  cat("Python / R result agreement: PASS\n")
+}
+
+# Validate the simulation results.
+
+stopifnot(
+  nrow(scenarios) == 11,
+  all(scenarios[, 2:4] >= 0)
+)
+
+stopifnot(
+  all(abs(scenarios[1, 2:4] - 102) < 1e-8)
+)
+
+stopifnot(
+  all(is.finite(scenarios[, 2:4]))
+)
+
+# Display the simulation results.
+
+cat("R checks: PASS\n")
+
+cat(
+  sprintf(
+    "Observed: 178, 109, 102 | published survival: %.3f\n",
+    survival
+  )
+)
+
+cat(
+  sprintf(
+    "Assumed K: %.1f | fitted recruitment: %.6f\n",
+    capacity,
+    recruitment
+  )
+)
+
+print(tail(scenarios, 1))
+
+cat("Simulation completed.\n")
+cat("Created R_observed_population.png\n")
+cat("Created R_scenario_comparison.png\n")
+cat("Created R_model_fit.csv\n")
+cat("Created R_scenario_results.csv\n")
